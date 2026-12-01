@@ -163,10 +163,16 @@ kbd{background:#222;border:1px solid #444;border-radius:4px;padding:2px 8px;font
 .squad-card-head strong{font-size:14px;letter-spacing:1.5px;color:#8ee3b8;text-transform:uppercase}
 #squadStatus{font-size:12px;color:#aaa}
 .squad-form{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.squad-form #relayAddress{grid-column:1/-1}
 .squad-form input{min-width:0;padding:10px 11px;background:#111917;color:#fff;border:1px solid #35443c;border-radius:7px;font:inherit;outline:none}
 .squad-form input:focus{border-color:#75dca8;box-shadow:0 0 0 2px rgba(117,220,168,.14)}
 .squad-actions{display:flex;gap:8px;margin-top:8px}
 .squad-actions .btn{flex:1;margin:0;padding:9px 10px;font-size:13px}
+.squad-actions.secondary{margin-top:7px}
+.public-rooms{display:grid;gap:6px;margin-top:8px;max-height:102px;overflow:auto}
+.public-room{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 9px;border-radius:7px;background:rgba(255,255,255,.045);font-size:12px;color:#d9e7df}
+.public-room button{padding:5px 9px;background:#1f7e50;color:#fff;border:0;border-radius:5px;font-weight:700;cursor:pointer}
+.public-room button:disabled{opacity:.5;cursor:default}
 .squad-hint{margin:8px 0 0!important;text-align:left!important;font-size:12px!important;color:#9daaa2;max-width:none!important}
 #squadRoster{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px;min-height:20px}
 .squad-chip{font-size:12px;color:#d9e7df;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.08);border-radius:99px;padding:4px 9px}
@@ -265,12 +271,18 @@ kbd{background:#222;border:1px solid #444;border-radius:4px;padding:2px 8px;font
     <div class="squad-form">
       <input id="roomCode" maxlength="12" aria-label="Room code" placeholder="Room code">
       <input id="playerName" maxlength="16" aria-label="Player name" placeholder="Your name">
+      <input id="relayAddress" maxlength="200" aria-label="Global relay address" placeholder="Global relay URL (optional)">
     </div>
     <div class="squad-actions">
       <button class="btn btn-success" id="btnSquadConnect">Connect to squad</button>
       <button class="btn btn-dark" id="btnInvite" disabled>Copy invite</button>
     </div>
-    <p class="squad-hint">See friends in the world and climb the squad kill board.</p>
+    <div class="squad-actions secondary">
+      <button class="btn btn-secondary" id="btnPublicRooms">Browse global rooms</button>
+      <button class="btn btn-primary" id="btnQuickJoin">Quick join</button>
+    </div>
+    <p class="squad-hint">Global rooms show players currently connected to the same relay. Share the relay URL with friends.</p>
+    <div class="public-rooms" id="publicRooms" aria-live="polite"></div>
     <div id="squadRoster" aria-live="polite"><span class="squad-chip">Run the relay server to invite friends</span></div>
   </section>
   <div class="home-buttons">
@@ -388,7 +400,7 @@ const state = {
   damageMultiplier:1, fireRateMultiplier:1, cashMultiplier:1,
   baseDamage:10,
 };
-const network = { socket:null, id:null, room:'', nickname:'Survivor', players:new Map(), runKills:0, lastSent:0 };
+const network = { socket:null, id:null, room:'', roomIsPublic:false, relayUrl:'', nickname:'Survivor', players:new Map(), publicRooms:[], pendingMessages:[], runKills:0, lastSent:0 };
 const remoteAvatars = new Map();
 
 // ---------- PERSISTENCE ----------
@@ -1600,10 +1612,15 @@ function renderSquad(){
   const roster=document.getElementById('squadRoster');
   const hud=document.getElementById('squadHudList');
   const status=document.getElementById('squadStatus');
+  const browseButton=document.getElementById('btnPublicRooms');
   const connected=!!network.id;
   document.getElementById('btnSquadConnect').textContent=connected?'Leave squad':'Connect to squad';
   document.getElementById('btnInvite').disabled=!connected;
-  status.textContent=connected?`Connected · ${network.players.size+1}/4`:'Relay offline';
+  document.getElementById('btnQuickJoin').disabled=connected;
+  status.textContent=connected
+    ?`${network.roomIsPublic?'Public':'Private'} · ${network.players.size+1}/4`
+    :network.socket?'Connected to relay · not in a room':'Relay offline';
+  browseButton.textContent=network.publicRooms.length?'Refresh global rooms':'Browse global rooms';
   roster.replaceChildren();
   if(connected){
     const members=[{name:network.nickname,kills:network.runKills,you:true},...network.players.values()]
@@ -1631,6 +1648,31 @@ function renderSquad(){
     });
   }
   document.getElementById('squadHud').classList.toggle('active',connected&&state.running);
+  renderPublicRooms();
+}
+
+function renderPublicRooms(){
+  const container=document.getElementById('publicRooms');
+  container.replaceChildren();
+  if(network.publicRooms.length===0){
+    const note=document.createElement('span');
+    note.className='squad-chip';
+    note.textContent='No public squads found. Quick join creates one.';
+    container.appendChild(note);
+    return;
+  }
+  network.publicRooms.forEach(room=>{
+    const row=document.createElement('div');
+    row.className='public-room';
+    const detail=document.createElement('span');
+    detail.textContent=`${room.code} · ${room.players}/${room.maxPlayers} players`;
+    const button=document.createElement('button');
+    button.textContent='Join';
+    button.disabled=room.players>=room.maxPlayers||!network.socket||network.socket.readyState!==WebSocket.OPEN;
+    button.addEventListener('click',()=>sendSquadMessage({type:'join',room:room.code,name:network.nickname}));
+    row.append(detail,button);
+    container.appendChild(row);
+  });
 }
 
 function createRemoteAvatar(player){
@@ -1711,29 +1753,40 @@ function updateRemoteAvatars(dt){
   }
 }
 
-function connectToSquad(){
-  if(network.socket&&network.socket.readyState< WebSocket.CLOSING){
-    const socket=network.socket;
-    network.socket=null; network.id=null; network.players.clear();
-    for(const id of remoteAvatars.keys()) removeRemoteAvatar(id);
-    renderSquad();
-    socket.close(1000,'Left squad');
+function getRelaySocketUrl(){
+  const configured=document.getElementById('relayAddress').value.trim();
+  const relayUrl=configured?new URL(configured):new URL(location.href);
+  if(!['http:','https:','ws:','wss:'].includes(relayUrl.protocol)) throw new Error('Use an HTTP(S) or WS(S) relay URL.');
+  if(relayUrl.username||relayUrl.password) throw new Error('Relay URLs cannot contain usernames or passwords.');
+  if(location.protocol==='https:'&&['http:','ws:'].includes(relayUrl.protocol)) throw new Error('Secure game pages require an HTTPS or WSS relay URL.');
+  relayUrl.protocol=relayUrl.protocol==='https:'?'wss:':relayUrl.protocol==='http:'?'ws:':relayUrl.protocol;
+  if(!relayUrl.pathname||relayUrl.pathname==='/') relayUrl.pathname='/ws';
+  relayUrl.search=''; relayUrl.hash='';
+  return relayUrl.toString();
+}
+
+function sendSquadMessage(message){
+  if(network.socket?.readyState===WebSocket.OPEN){
+    network.socket.send(JSON.stringify(message));
     return;
   }
-  const room=document.getElementById('roomCode').value.trim().toUpperCase();
-  const nickname=document.getElementById('playerName').value.trim().slice(0,16)||'Survivor';
-  if(!/^[A-Z0-9_-]{3,12}$/.test(room)){
-    showNotification('Room codes must be 3–12 letters or numbers.',2500);
+  if(network.socket?.readyState===WebSocket.CONNECTING){
+    network.pendingMessages.push(message);
     return;
   }
-  network.room=room;
-  network.nickname=nickname;
-  const scheme=location.protocol==='https:'?'wss:':'ws:';
-  const socket=new WebSocket(`${scheme}//${location.host}/ws`);
+  if(network.socket&&network.socket.readyState<WebSocket.CLOSING) return;
+  let url;
+  try{ url=getRelaySocketUrl(); }
+  catch(error){ showNotification(error.message,3000); return; }
+  const socket=new WebSocket(url);
   network.socket=socket;
-  document.getElementById('squadStatus').textContent='Connecting…';
+  network.relayUrl=url;
+  network.pendingMessages=[message];
+  document.getElementById('squadStatus').textContent='Connecting to global relay…';
   socket.addEventListener('open',()=>{
-    socket.send(JSON.stringify({type:'join',room,name:nickname}));
+    if(network.socket!==socket) return;
+    const pending=network.pendingMessages.splice(0);
+    pending.forEach(item=>socket.send(JSON.stringify(item)));
   });
   socket.addEventListener('message',event=>{
     if(network.socket!==socket) return;
@@ -1742,10 +1795,16 @@ function connectToSquad(){
     catch(error){ console.warn('Invalid relay message:',error); return; }
     if(message.type==='joined'){
       network.id=message.id;
+      network.room=message.room;
+      network.roomIsPublic=!!message.public;
+      document.getElementById('roomCode').value=message.room;
       network.players.clear();
       message.players.forEach(player=>network.players.set(player.id,player));
       renderSquad();
-      showNotification(`Squad connected · room ${message.room}`,2200);
+      showNotification(`${message.public?'Public squad':'Squad'} connected · ${message.room}`,2200);
+    }else if(message.type==='room_list'){
+      network.publicRooms=message.rooms;
+      renderSquad();
     }else if(message.type==='player_join'){
       network.players.set(message.player.id,message.player);
       renderSquad();
@@ -1774,16 +1833,60 @@ function connectToSquad(){
   socket.addEventListener('error',()=>{
     if(network.socket!==socket) return;
     document.getElementById('squadStatus').textContent='Relay unavailable';
-    showNotification('Could not reach the relay. Start it with npm start.',3000);
+    showNotification('Could not reach that relay. Check the URL and server.',3000);
   });
   socket.addEventListener('close',()=>{
     if(network.socket!==socket) return;
     network.socket=null;
     network.id=null;
     network.players.clear();
+    network.publicRooms=[];
+    network.pendingMessages=[];
     for(const id of remoteAvatars.keys()) removeRemoteAvatar(id);
     renderSquad();
   });
+}
+
+function connectToSquad(){
+  const nickname=document.getElementById('playerName').value.trim().slice(0,16)||'Survivor';
+  network.nickname=nickname;
+  if(network.id){
+    const socket=network.socket;
+    network.socket=null; network.id=null; network.players.clear();
+    network.roomIsPublic=false; network.publicRooms=[];
+    network.pendingMessages=[];
+    for(const id of remoteAvatars.keys()) removeRemoteAvatar(id);
+    renderSquad();
+    socket?.close(1000,'Left squad');
+    return;
+  }
+  const room=document.getElementById('roomCode').value.trim().toUpperCase();
+  if(!/^[A-Z0-9_-]{3,12}$/.test(room)){
+    showNotification('Room codes must be 3–12 letters or numbers.',2500);
+    return;
+  }
+  network.room=room;
+  sendSquadMessage({type:'join',room,name:nickname});
+}
+
+function browsePublicRooms(){
+  network.nickname=document.getElementById('playerName').value.trim().slice(0,16)||'Survivor';
+  network.publicRooms=[];
+  renderPublicRooms();
+  const button=document.getElementById('btnPublicRooms');
+  button.disabled=true;
+  document.getElementById('squadStatus').textContent='Refreshing global rooms…';
+  setTimeout(()=>{button.disabled=false;},600);
+  sendSquadMessage({type:'browse'});
+}
+
+function quickJoinPublicRoom(){
+  if(network.id){
+    showNotification('Leave your current squad before quick joining.',2200);
+    return;
+  }
+  network.nickname=document.getElementById('playerName').value.trim().slice(0,16)||'Survivor';
+  sendSquadMessage({type:'quick_join',name:network.nickname});
 }
 
 function sendNetworkState(now){
@@ -1799,6 +1902,11 @@ async function copySquadInvite(){
   const invite=new URL(location.href);
   invite.search=''; invite.hash='';
   invite.searchParams.set('room',network.room);
+  if(network.relayUrl){
+    const relay=new URL(network.relayUrl);
+    relay.protocol=relay.protocol==='wss:'?'https:':'http:';
+    if(relay.origin!==location.origin) invite.searchParams.set('relay',relay.toString());
+  }
   if(!navigator.clipboard){
     showNotification('Clipboard access is unavailable in this browser.',2500);
     return;
@@ -2021,6 +2129,8 @@ document.getElementById('btnResume').addEventListener('click', togglePause);
 document.getElementById('btnQuit').addEventListener('click', ()=>{ state.paused=false; showHomeScreen(); });
 document.getElementById('btnSquadConnect').addEventListener('click',connectToSquad);
 document.getElementById('btnInvite').addEventListener('click',copySquadInvite);
+document.getElementById('btnPublicRooms').addEventListener('click',browsePublicRooms);
+document.getElementById('btnQuickJoin').addEventListener('click',quickJoinPublicRoom);
 document.getElementById('touchFire').addEventListener('pointerdown',e=>{ e.preventDefault(); state.shooting=true; shoot(); });
 document.getElementById('touchFire').addEventListener('pointerup',()=>{ state.shooting=false; });
 document.getElementById('touchFire').addEventListener('pointercancel',()=>{ state.shooting=false; });
@@ -2069,14 +2179,21 @@ document.getElementById('setShake').addEventListener('change', e=>{
 const inviteRoom=new URLSearchParams(location.search).get('room');
 document.getElementById('roomCode').value=inviteRoom&&/^[A-Z0-9_-]{3,12}$/i.test(inviteRoom)
   ?inviteRoom.toUpperCase():Math.random().toString(36).slice(2,8).toUpperCase();
+const inviteRelay=new URLSearchParams(location.search).get('relay');
 try{
   document.getElementById('playerName').value=localStorage.getItem('zw_player_name')||'';
+  document.getElementById('relayAddress').value=inviteRelay||localStorage.getItem('zw_relay_url')||'';
 }catch(error){
   console.warn('Could not restore player name:',error);
+  if(inviteRelay) document.getElementById('relayAddress').value=inviteRelay;
 }
 document.getElementById('playerName').addEventListener('change',event=>{
   try{localStorage.setItem('zw_player_name',event.target.value.slice(0,16));}
   catch(error){console.warn('Could not save player name:',error);}
+});
+document.getElementById('relayAddress').addEventListener('change',event=>{
+  try{localStorage.setItem('zw_relay_url',event.target.value.trim());}
+  catch(error){console.warn('Could not save relay URL:',error);}
 });
 loadProgress();
 initMissions();

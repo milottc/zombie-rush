@@ -3,7 +3,7 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
-const { randomUUID } = require('node:crypto');
+const { randomBytes, randomUUID } = require('node:crypto');
 const { WebSocket, WebSocketServer } = require('ws');
 
 const WORLD_LIMIT = 150;
@@ -32,7 +32,32 @@ function createRelayServer(options = {}) {
   const port = Number(options.port ?? process.env.PORT ?? 4173);
   const staticDir = options.staticDir || __dirname;
   const maxPlayers = options.maxPlayers || MAX_PLAYERS;
+  const allowedOrigins = new Set(
+    String(options.allowedOrigins ?? process.env.ALLOWED_ORIGINS ?? '')
+      .split(',')
+      .map(value => value.trim())
+      .filter(Boolean)
+      .map(value => new URL(value).origin.toLowerCase()),
+  );
   const rooms = new Map();
+  const browsers = new Set();
+  function publicRoomList() {
+    return [...rooms.entries()]
+      .filter(([, room]) => room.isPublic)
+      .map(([code, room]) => ({ code, players: room.size, maxPlayers }))
+      .sort((a, b) => b.players - a.players || a.code.localeCompare(b.code));
+  }
+  function publishRoomList() {
+    const message = { type: 'room_list', rooms: publicRoomList() };
+    for (const browser of browsers) send(browser.socket, message);
+  }
+  function createPublicRoomCode() {
+    let code;
+    do {
+      code = randomBytes(3).toString('hex').toUpperCase();
+    } while (rooms.has(code));
+    return code;
+  }
   const server = http.createServer((request, response) => {
     const url = new URL(request.url, 'http://localhost');
     if (request.method !== 'GET') {
@@ -40,7 +65,9 @@ function createRelayServer(options = {}) {
       return;
     }
     if (url.pathname === '/healthz') {
-      response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true, rooms: rooms.size }));
+      response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+        ok: true, rooms: rooms.size, publicRooms: publicRoomList().length,
+      }));
       return;
     }
     if (url.pathname !== '/' && url.pathname !== '/index.html') {
@@ -56,6 +83,18 @@ function createRelayServer(options = {}) {
     fs.createReadStream(path.join(staticDir, 'index.html')).pipe(response);
   });
   const wss = new WebSocketServer({ noServer: true, maxPayload: 4096 });
+  const heartbeat = setInterval(() => {
+    for (const client of wss.clients) {
+      if (client.readyState !== WebSocket.OPEN) continue;
+      if (client.isAlive === false) {
+        client.terminate();
+        continue;
+      }
+      client.isAlive = false;
+      client.ping();
+    }
+  }, 30000);
+  heartbeat.unref();
 
   function leave(player) {
     if (!player.room) return;
@@ -65,6 +104,7 @@ function createRelayServer(options = {}) {
     broadcast(room, { type: 'player_leave', id: player.id, name: player.name });
     if (room.size === 0) rooms.delete(player.room);
     player.room = null;
+    publishRoomList();
   }
 
   server.on('upgrade', (request, socket, head) => {
@@ -78,13 +118,18 @@ function createRelayServer(options = {}) {
     }
     const origin = request.headers.origin;
     const requestHost = request.headers.host;
-    let originHost = '';
+    let originUrl = null;
     try {
-      if (origin) originHost = new URL(origin).host.toLowerCase();
+      if (origin) originUrl = new URL(origin);
     } catch {
-      originHost = '';
+      originUrl = null;
     }
-    if (url.pathname !== '/ws' || (origin && (!originHost || originHost !== String(requestHost).toLowerCase()))) {
+    const forwardedProtocol = String(request.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    const requestProtocol = forwardedProtocol === 'https' || request.socket.encrypted ? 'https:' : 'http:';
+    const sameOrigin = originUrl &&
+      originUrl.origin.toLowerCase() === new URL(`${requestProtocol}//${requestHost}`).origin.toLowerCase();
+    const allowlistedOrigin = originUrl && allowedOrigins.has(originUrl.origin.toLowerCase());
+    if (url.pathname !== '/ws' || (origin && !sameOrigin && !allowlistedOrigin)) {
       socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
@@ -93,16 +138,19 @@ function createRelayServer(options = {}) {
   });
 
   wss.on('connection', socket => {
+    socket.isAlive = true;
+    socket.on('pong', () => { socket.isAlive = true; });
     const player = {
       id: randomUUID(), socket, room: null, name: 'Survivor',
       x: 0, y: 0, z: 0, yaw: 0, hp: 100, kills: 0, lastUpdate: 0,
+      browsing: false, lastBrowse: 0,
     };
     const joinTimeout = setTimeout(() => {
       if (!player.room) {
-        send(socket, { type: 'error', message: 'Join a squad to keep this relay connection open.' });
-        socket.close(1008, 'Join required');
+        send(socket, { type: 'error', message: 'Reconnect to browse or join a squad.' });
+        socket.close(1008, 'Lobby connection expired');
       }
-    }, 10000);
+    }, 120000);
 
     socket.on('message', raw => {
       let message;
@@ -112,33 +160,67 @@ function createRelayServer(options = {}) {
         send(socket, { type: 'error', message: 'Invalid message.' });
         return;
       }
+      if (!message || typeof message !== 'object' || Array.isArray(message)) {
+        send(socket, { type: 'error', message: 'Message must be a JSON object.' });
+        return;
+      }
 
-      if (message.type === 'join' && !player.room) {
+      if (message.type === 'browse') {
+        const now = Date.now();
+        if (now - player.lastBrowse < 500) return;
+        player.lastBrowse = now;
+        player.browsing = true;
+        browsers.add(player);
+        send(socket, { type: 'room_list', rooms: publicRoomList() });
+        return;
+      }
+
+      if (message.type === 'quick_join') {
+        const available = [...rooms.entries()]
+          .filter(([, room]) => room.isPublic && room.size < maxPlayers)
+          .sort((a, b) => b[1].size - a[1].size || a[0].localeCompare(b[0]));
+        const roomCode = available[0]?.[0] || createPublicRoomCode();
+        message = { ...message, type: 'join', room: roomCode, public: true };
+      }
+
+      if (message.type === 'join') {
         const roomCode = String(message.room || '').trim().toUpperCase();
         if (!/^[A-Z0-9_-]{3,12}$/.test(roomCode)) {
           send(socket, { type: 'error', message: 'Room code must be 3–12 letters or numbers.' });
           return;
         }
         let room = rooms.get(roomCode);
-        if (room && room.size >= maxPlayers) {
+        const alreadyInTarget = player.room === roomCode;
+        if (room && room.size >= maxPlayers && !alreadyInTarget) {
           send(socket, { type: 'error', message: 'That squad is full.' });
-          socket.close(1008, 'Squad full');
           return;
         }
+        if (alreadyInTarget) {
+          send(socket, {
+            type: 'joined', id: player.id, room: roomCode, public: room.isPublic,
+            players: [...room.values()].filter(peer => peer.id !== player.id).map(publicPlayer),
+          });
+          return;
+        }
+        leave(player);
         if (!room) {
           room = new Map();
+          room.isPublic = !!message.public;
           rooms.set(roomCode, room);
         }
         player.room = roomCode;
+        player.browsing = false;
+        browsers.delete(player);
         clearTimeout(joinTimeout);
         player.name = String(message.name || 'Survivor')
           .replace(/[^a-zA-Z0-9 _.-]/g, '').trim().slice(0, 16) || 'Survivor';
         room.set(player.id, player);
         send(socket, {
-          type: 'joined', id: player.id, room: roomCode,
+          type: 'joined', id: player.id, room: roomCode, public: room.isPublic,
           players: [...room.values()].filter(peer => peer.id !== player.id).map(publicPlayer),
         });
         broadcast(room, { type: 'player_join', player: publicPlayer(player) }, player.id);
+        publishRoomList();
         return;
       }
 
@@ -166,6 +248,9 @@ function createRelayServer(options = {}) {
 
       if (message.type === 'kill') {
         if (!ALLOWED_KILLS.has(message.target) || typeof message.headshot !== 'boolean') return;
+        const now = Date.now();
+        if (now - player.lastKillMessage < 200) return;
+        player.lastKillMessage = now;
         const kills = Number(message.kills);
         if (Number.isFinite(kills)) player.kills = Math.max(player.kills, Math.min(1000000, Math.floor(kills)));
         broadcast(room, {
@@ -177,6 +262,7 @@ function createRelayServer(options = {}) {
 
     socket.on('close', () => {
       clearTimeout(joinTimeout);
+      browsers.delete(player);
       leave(player);
     });
     socket.on('error', error => console.error('Relay socket error:', error.message));
@@ -194,6 +280,7 @@ function createRelayServer(options = {}) {
       });
     }),
     close: () => new Promise((resolve, reject) => {
+      clearInterval(heartbeat);
       for (const client of wss.clients) client.close(1001, 'Server shutting down');
       wss.close(error => {
         if (error) return reject(error);
