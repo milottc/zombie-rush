@@ -1,0 +1,12 @@
+{
+  "name": "zombie-rush",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "start": "node relay-server.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "ws": "^8.18.3"
+  }
+}
